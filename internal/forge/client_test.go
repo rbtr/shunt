@@ -679,3 +679,52 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 	t.Cleanup(srv.Close)
 	return New(srv.URL, "token")
 }
+
+func TestRunStatusAsksForTheCommitsRunsOnly(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/o/r/actions/runs" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		requests++
+		if got := r.URL.Query().Get("head_sha"); got != "sha" {
+			t.Fatalf("head_sha = %q, want sha", got)
+		}
+		_ = json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{
+			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success"},
+			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 7, WorkflowID: "ci.yaml", Status: "failure"},
+		}})
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "token")
+
+	status, err := c.RunStatus(context.Background(), "o", "r", "sha", "mq/main/staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "success" || requests != 1 {
+		t.Fatalf("RunStatus = %q after %d requests, want success after 1", status, requests)
+	}
+}
+
+func TestRunStatusWalksAllRunsWhenTheForgeIgnoresTheFilter(t *testing.T) {
+	var pages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages = append(pages, r.URL.RawQuery)
+		runs := []workflowRun{{CommitSHA: "other", PrettyRef: "mq/main/staging", IndexInRepo: 9, Status: "running"}}
+		if r.URL.Query().Get("page") == "1" {
+			runs = append(runs, workflowRun{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, Status: "success"})
+		}
+		_ = json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: runs})
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "token")
+
+	status, err := c.RunStatus(context.Background(), "o", "r", "sha", "mq/main/staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "success" || len(pages) != 2 {
+		t.Fatalf("RunStatus = %q after requests %v, want success after the filtered try and one page", status, pages)
+	}
+}
