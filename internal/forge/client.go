@@ -240,9 +240,20 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
+	// Every page: a repository with more open pull requests than one page holds
+	// would otherwise leave the rest unseen, scheduled or not. Forgejo filters the
+	// pull list in its query, before paging, so a short page is the last one.
 	var prs []PullRequest
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls?state=open&limit=50", repoPath(owner, repo)), nil, &prs); err != nil {
-		return nil, err
+	for page := 1; ; page++ {
+		var batch []PullRequest
+		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), issuePageLimit, page)
+		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, err
+		}
+		prs = append(prs, batch...)
+		if len(batch) < issuePageLimit {
+			break
+		}
 	}
 	if base == "" {
 		return prs, nil
@@ -289,7 +300,10 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 				latest = comment
 			}
 		}
-		if len(comments) < issuePageLimit {
+		// Forgejo drops entries the caller may not see (and those it cannot load) from a
+		// timeline page after paging, so a short page is not the last one: only an empty
+		// page ends the timeline.
+		if len(comments) == 0 {
 			break
 		}
 	}
@@ -340,7 +354,7 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 // if no run exists yet. Prefer Forgejo's run-level status because dependent task
 // rows are materialized lazily in multi-job workflows.
 func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
 		return aggregateMatchingRuns(runs, sha, branch), nil
 	} else if !strings.Contains(err.Error(), "http 404") {
@@ -399,7 +413,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 // when Forgejo/Gitea exposes one. Not every version includes this in the task
 // payload, so an empty URL is a valid "not available" result.
 func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
 		if run := latestMatchingRun(runs, sha, branch); run != nil {
 			if run.HTMLURL != "" {
@@ -504,7 +518,26 @@ func latestRun(tasks []workflowTask, sha, branch string) (int, string) {
 	return runNumber, workflowID
 }
 
-func (c *Client) listActionRuns(ctx context.Context, owner, repo string) ([]workflowRun, error) {
+func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([]workflowRun, error) {
+	// Forgejo filters runs by commit (head_sha). Ask for the commit's runs first: walking
+	// every run in a busy repository costs one request per 50 runs on every poll. A forge
+	// that ignores the filter returns other commits' runs; then walk them all as before.
+	if sha != "" {
+		var rr runsResponse
+		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s&limit=%d", repoPath(owner, repo), url.QueryEscape(sha), runPageLimit), nil, &rr); err != nil {
+			return nil, err
+		}
+		filtered := len(rr.WorkflowRuns) < runPageLimit
+		for _, run := range rr.WorkflowRuns {
+			if run.CommitSHA != sha {
+				filtered = false
+				break
+			}
+		}
+		if filtered {
+			return rr.WorkflowRuns, nil
+		}
+	}
 	var out []workflowRun
 	for page := 1; ; page++ {
 		var rr runsResponse

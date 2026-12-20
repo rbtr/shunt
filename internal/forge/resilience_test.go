@@ -3,6 +3,7 @@ package forge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -288,4 +289,43 @@ func resetProcessLimiter(t *testing.T) {
 		processLimiter = previous
 		processLimiterMu.Unlock()
 	})
+}
+
+func TestListOpenPRsReadsEveryPage(t *testing.T) {
+	resetProcessLimiter(t)
+	var pages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		pages = append(pages, page)
+		var n, first int
+		switch page {
+		case "1":
+			n, first = issuePageLimit, 1
+		case "2":
+			n, first = 3, issuePageLimit+1
+		default:
+			t.Fatalf("unexpected page %q", page)
+		}
+		body := "["
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				body += ","
+			}
+			body += fmt.Sprintf(`{"number":%d,"base":{"ref":"main"}}`, first+i)
+		}
+		_, _ = w.Write([]byte(body + "]"))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv.URL, testResilienceConfig())
+	prs, err := client.ListOpenPRs(context.Background(), "o", "r", "main")
+	if err != nil {
+		t.Fatalf("ListOpenPRs: %v", err)
+	}
+	if len(prs) != issuePageLimit+3 {
+		t.Fatalf("got %d pull requests, want %d", len(prs), issuePageLimit+3)
+	}
+	if len(pages) != 2 {
+		t.Fatalf("pages requested = %v, want [1 2]", pages)
+	}
 }
