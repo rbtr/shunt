@@ -289,7 +289,10 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 				latest = comment
 			}
 		}
-		if len(comments) < issuePageLimit {
+		// Forgejo drops entries the caller may not see (and those it cannot load) from a
+		// timeline page after paging, so a short page is not the last one: only an empty
+		// page ends the timeline.
+		if len(comments) == 0 {
 			break
 		}
 	}

@@ -171,6 +171,10 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
+		case "3":
+			if err := json.NewEncoder(w).Encode([]timelineComment{}); err != nil {
+				t.Fatal(err)
+			}
 		default:
 			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 		}
@@ -184,6 +188,41 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 	}
 	if state.Scheduled || !state.UpdatedAt.Equal(cancelledAt) {
 		t.Fatalf("state = %#v, want latest cancellation", state)
+	}
+}
+
+// Forgejo filters a timeline page after paging, so page 1 of a long timeline can hold
+// fewer than limit entries while the schedule sits on page 2 (zeta-reticuli/platform#1195:
+// 49 entries on page 1, its pull_scheduled_merge on page 2).
+func TestAutomergeStateReadsPastShortTimelinePage(t *testing.T) {
+	scheduledAt := time.Date(2026, 12, 20, 19, 25, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var comments []timelineComment
+		switch r.URL.Query().Get("page") {
+		case "1":
+			comments = make([]timelineComment, issuePageLimit-1)
+			for i := range comments {
+				comments[i] = timelineComment{ID: int64(i + 1), Type: "comment"}
+			}
+		case "2":
+			comments = []timelineComment{{ID: 62, Type: "pull_scheduled_merge", CreatedAt: scheduledAt}}
+		case "3":
+			comments = []timelineComment{}
+		default:
+			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
+		}
+		if err := json.NewEncoder(w).Encode(comments); err != nil {
+			t.Fatal(err)
+		}
+	}))
+	defer srv.Close()
+
+	state, err := New(srv.URL, "token").AutomergeState(context.Background(), "o", "r", 7)
+	if err != nil {
+		t.Fatalf("AutomergeState: %v", err)
+	}
+	if !state.Scheduled || !state.UpdatedAt.Equal(scheduledAt) {
+		t.Fatalf("state = %#v, want the schedule on page 2", state)
 	}
 }
 
