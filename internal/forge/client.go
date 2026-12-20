@@ -240,9 +240,20 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
+	// Every page: a repository with more open pull requests than one page holds
+	// would otherwise leave the rest unseen, scheduled or not. Forgejo filters the
+	// pull list in its query, before paging, so a short page is the last one.
 	var prs []PullRequest
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls?state=open&limit=50", repoPath(owner, repo)), nil, &prs); err != nil {
-		return nil, err
+	for page := 1; ; page++ {
+		var batch []PullRequest
+		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), issuePageLimit, page)
+		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, err
+		}
+		prs = append(prs, batch...)
+		if len(batch) < issuePageLimit {
+			break
+		}
 	}
 	if base == "" {
 		return prs, nil
