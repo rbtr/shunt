@@ -55,9 +55,9 @@ Otherwise use a normal branch and pull request.
 make lint test build
 ```
 
-Use narrower commands while iterating (`GOTOOLCHAIN=go1.25.12 go test
-./internal/engine`, `GOTOOLCHAIN=go1.25.12 go test ./...`,
-`GOTOOLCHAIN=go1.25.12 go vet ./...`), but finish with the full command above for
+Use narrower commands while iterating (`GOTOOLCHAIN=go1.26.12 go test
+./internal/engine`, `GOTOOLCHAIN=go1.26.12 go test ./...`,
+`GOTOOLCHAIN=go1.26.12 go vet ./...`), but finish with the full command above for
 code changes.
 
 ## Public-copy and security checklist

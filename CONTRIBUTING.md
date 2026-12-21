@@ -24,7 +24,7 @@ make test    # unit tests — the bisection state machine is mock-driven
 make lint    # gofmt + go vet (the CI gate)
 ```
 
-The Makefile defaults to the patched Go 1.25.12 toolchain. Override
+The Makefile defaults to the patched Go 1.26.12 toolchain. Override
 `GOTOOLCHAIN` only with another release that includes the same security fixes.
 There are **no external dependencies** — please keep it that way unless there's
 a compelling reason.

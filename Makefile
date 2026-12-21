@@ -1,7 +1,7 @@
 BINARY   := shunt
 IMAGE    ?= shunt:dev
 PLATFORM ?= linux/amd64
-GOTOOLCHAIN := go1.25.12
+GOTOOLCHAIN := go1.26.12
 
 .PHONY: build test vet fmt lint docker helm-lint kustomize run tidy clean
 
