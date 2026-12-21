@@ -1289,9 +1289,24 @@ func (e *Engine) removeActive(a *activeBatch) {
 }
 
 // cleanupBatch removes the batch from the active list and deletes its staging
-// branch. Called on every path that finishes with a batch (land, skip, bounce).
+// branch when the forge allows it. Forgejo rejects deletion of any branch matched
+// by a protection rule with 403 branch protected, and shunt protects
+// mq/<base>/staging* while its README retains staging refs for audit/debug links.
+// A non-empty RuleName from ProtectedBranch means a rule matches, so skip the
+// futile delete; protected staging refs stay retained. Unprotected staging refs
+// are deleted when protection state is known, so evicted batches do not leak refs.
+// Called on every path that finishes with a batch (land, skip, bounce).
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	e.removeActive(a)
+	bp, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch)
+	if err != nil {
+		// Without protection state, do not risk deleting a protected ref (or 403).
+		e.logger.Info("skipping staging branch deletion without protection state", "branch", a.stagingBranch, "error", err)
+		return
+	}
+	if bp.RuleName != "" {
+		return
+	}
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
 		e.logger.Warn("failed to delete staging branch",
 			"branch", a.stagingBranch, "error", err)

@@ -90,6 +90,7 @@ type Review struct {
 // BranchProtection is the subset of a base-branch protection rule the
 // admission gate needs. Absent fields mean the rule does not gate on them.
 type BranchProtection struct {
+	RuleName                      string   `json:"rule_name"`
 	EnableStatusCheck             bool     `json:"enable_status_check"`
 	StatusCheckContexts           []string `json:"status_check_contexts"`
 	RequiredApprovals             int64    `json:"required_approvals"`
@@ -270,6 +271,7 @@ func (a *adapter) ProtectedBranch(ctx context.Context, owner, repo, branch strin
 		return forge.BranchProtection{}, err
 	}
 	return forge.BranchProtection{
+		RuleName:                      p.RuleName,
 		EnableStatusCheck:             p.EnableStatusCheck,
 		StatusCheckContexts:           p.StatusCheckContexts,
 		RequiredApprovals:             p.RequiredApprovals,

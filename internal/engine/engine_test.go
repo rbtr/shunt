@@ -971,6 +971,28 @@ func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 	}
 }
 
+func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
+	m := newMock(-1, 1)
+	m.protection = forge.BranchProtection{RuleName: "mq/main/staging*"}
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
+	a := &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-1", stagingSHA: "stage-1"}
+	e.active = []*activeBatch{a}
+
+	e.cleanupBatch(context.Background(), a)
+	if got := fmt.Sprint(m.calls); strings.Contains(got, "delete:") {
+		t.Fatalf("calls = %s, want no DeleteBranch call for protected staging ref", got)
+	}
+	if len(e.active) != 0 {
+		t.Fatalf("active batches = %d, want 0 after cleanup", len(e.active))
+	}
+
+	m.protection = forge.BranchProtection{}
+	e.cleanupBatch(context.Background(), &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-2", stagingSHA: "stage-2"})
+	if got := fmt.Sprint(m.calls); !strings.Contains(got, "delete:mq/main/staging-2") {
+		t.Fatalf("calls = %s, want DeleteBranch for unprotected staging ref", got)
+	}
+}
+
 func TestNativeLandingWaitsWithinGraceForForgeMerge(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	// The forge completes each released PR's merge only on the second
