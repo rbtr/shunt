@@ -142,6 +142,10 @@ func (b *burnInForge) ProtectedBranch(_ context.Context, _, _, _ string) (forge.
 	return forge.BranchProtection{}, nil
 }
 
+func (b *burnInForge) CommitStatuses(_ context.Context, _, _, _ string) ([]forge.CommitStatus, error) {
+	return nil, nil
+}
+
 func (b *burnInForge) LatestCommitStatus(_ context.Context, _, _, _, _ string) (forge.CommitStatus, bool, error) {
 	return forge.CommitStatus{}, false, nil
 }

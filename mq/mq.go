@@ -90,12 +90,14 @@ type Review struct {
 // BranchProtection is the subset of a base-branch protection rule the
 // admission gate needs. Absent fields mean the rule does not gate on them.
 type BranchProtection struct {
-	RequiredApprovals             int64 `json:"required_approvals"`
-	EnableApprovalsWhitelist      bool  `json:"enable_approvals_whitelist"`
-	BlockOnRejectedReviews        bool  `json:"block_on_rejected_reviews"`
-	BlockOnOfficialReviewRequests bool  `json:"block_on_official_review_requests"`
-	IgnoreStaleApprovals          bool  `json:"ignore_stale_approvals"`
-	DismissStaleApprovals         bool  `json:"dismiss_stale_approvals"`
+	EnableStatusCheck             bool     `json:"enable_status_check"`
+	StatusCheckContexts           []string `json:"status_check_contexts"`
+	RequiredApprovals             int64    `json:"required_approvals"`
+	EnableApprovalsWhitelist      bool     `json:"enable_approvals_whitelist"`
+	BlockOnRejectedReviews        bool     `json:"block_on_rejected_reviews"`
+	BlockOnOfficialReviewRequests bool     `json:"block_on_official_review_requests"`
+	IgnoreStaleApprovals          bool     `json:"ignore_stale_approvals"`
+	DismissStaleApprovals         bool     `json:"dismiss_stale_approvals"`
 }
 
 // CommitStatus mirrors the Forgejo API shape for commit statuses.
@@ -205,6 +207,7 @@ type ForgeClient interface {
 	ListReviews(ctx context.Context, owner, repo string, index int) ([]Review, error)
 	ProtectedBranch(ctx context.Context, owner, repo, branch string) (BranchProtection, error)
 	LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error)
+	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error)
 	RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	SetCommitStatus(ctx context.Context, owner, repo, sha, context, state, desc, targetURL string) error
@@ -267,6 +270,8 @@ func (a *adapter) ProtectedBranch(ctx context.Context, owner, repo, branch strin
 		return forge.BranchProtection{}, err
 	}
 	return forge.BranchProtection{
+		EnableStatusCheck:             p.EnableStatusCheck,
+		StatusCheckContexts:           p.StatusCheckContexts,
 		RequiredApprovals:             p.RequiredApprovals,
 		EnableApprovalsWhitelist:      p.EnableApprovalsWhitelist,
 		BlockOnRejectedReviews:        p.BlockOnRejectedReviews,
@@ -319,6 +324,24 @@ func (a *adapter) LatestCommitStatus(ctx context.Context, owner, repo, sha, stat
 		Context:     cs.Context,
 		CreatedAt:   cs.CreatedAt,
 	}, found, nil
+}
+
+func (a *adapter) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]forge.CommitStatus, error) {
+	list, err := a.fc.CommitStatuses(ctx, owner, repo, sha)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]forge.CommitStatus, len(list))
+	for i, cs := range list {
+		out[i] = forge.CommitStatus{
+			ID:          cs.ID,
+			Status:      cs.Status,
+			Description: cs.Description,
+			Context:     cs.Context,
+			CreatedAt:   cs.CreatedAt,
+		}
+	}
+	return out, nil
 }
 
 func (a *adapter) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {

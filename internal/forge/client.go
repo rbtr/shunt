@@ -350,6 +350,45 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 	return CommitStatus{}, false, nil
 }
 
+// CommitStatuses returns the latest commit status per context on sha. It reads
+// the status list with explicit pages and picks the newest status per context
+// client-side: the combined status endpoint slices to a default page of 30
+// without a defined order, which can hide a required check on busy commits.
+func (c *Client) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
+	byContext := map[string]CommitStatus{}
+	for page := 1; ; page++ {
+		var statuses []CommitStatus
+		path := fmt.Sprintf(
+			"/repos/%s/commits/%s/statuses?limit=%d&page=%d",
+			repoPath(owner, repo),
+			url.PathEscape(sha),
+			issuePageLimit,
+			page,
+		)
+		if err := c.do(ctx, http.MethodGet, path, nil, &statuses); err != nil {
+			return nil, err
+		}
+		for _, status := range statuses {
+			cur, ok := byContext[status.Context]
+			newer := status.ID > cur.ID
+			if !ok || status.ID == 0 || cur.ID == 0 {
+				newer = later(status.ID, status.CreatedAt, cur.ID, cur.CreatedAt)
+			}
+			if !ok || newer {
+				byContext[status.Context] = status
+			}
+		}
+		if len(statuses) < issuePageLimit {
+			break
+		}
+	}
+	out := make([]CommitStatus, 0, len(byContext))
+	for _, s := range byContext {
+		out = append(out, s)
+	}
+	return out, nil
+}
+
 // RunStatus returns the aggregate gate workflow status for (sha, branch), or ""
 // if no run exists yet. Prefer Forgejo's run-level status because dependent task
 // rows are materialized lazily in multi-job workflows.
@@ -567,21 +606,90 @@ func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int)
 	return reviews, nil
 }
 
-// ProtectedBranch returns the branch-protection rule for branch, or
+// ProtectedBranch returns the first branch-protection rule matching branch, or
 // (zero-value, nil) when the branch has no protection rule (not blocked).
+// Forgejo's list endpoint returns every rule in merge-gate priority order and
+// ignores page/limit, so one request suffices. The path
+// /branches/{branch}/protection is parsed as branch "{branch}/protection" and
+// 404s, which would silently disable the admission gate. A list or rule-match
+// error is returned rather than treated as an unprotected branch.
 func (c *Client) ProtectedBranch(ctx context.Context, owner, repo, branch string) (BranchProtection, error) {
-	data, err := c.doRaw(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branches/%s/protection", repoPath(owner, repo), url.PathEscape(branch)), nil)
-	if errors.Is(err, ErrNotFound) {
-		return BranchProtection{}, nil
-	}
-	if err != nil {
+	var rules []BranchProtection
+	path := fmt.Sprintf("/repos/%s/branch_protections", repoPath(owner, repo))
+	if err := c.do(ctx, http.MethodGet, path, nil, &rules); err != nil {
 		return BranchProtection{}, err
 	}
-	var p BranchProtection
-	if err := json.Unmarshal(data, &p); err != nil {
-		return BranchProtection{}, err
+	for _, p := range rules {
+		ok, err := matchBranchRule(p.RuleName, branch)
+		if err != nil {
+			return BranchProtection{}, err
+		}
+		if ok {
+			return p, nil
+		}
 	}
-	return p, nil
+	return BranchProtection{}, nil
+}
+
+// matchBranchRule mirrors Forgejo's ProtectedBranch.Match for plain names
+// (case-insensitive) and '*'/'?' glob rules ('/' is a separator, so neither '*'
+// nor '?' crosses it). Character classes, alternation, and escapes fail closed
+// via an error rather than risking selection of the wrong protection rule.
+func matchBranchRule(pattern, branch string) (bool, error) {
+	if strings.ContainsAny(pattern, `*?\[]{}`) {
+		if strings.ContainsAny(pattern, `\[]{}`) || strings.Contains(pattern, "**") {
+			return false, fmt.Errorf("unsupported special syntax in branch-protection rule %q", pattern)
+		}
+		return matchRuneGlob(pattern, branch, '/'), nil
+	}
+	return strings.EqualFold(pattern, branch), nil
+}
+
+// MatchGlob matches a status-context glob pattern: '*' matches any run of
+// characters including '/' and '?' matches one character (any rune).
+func MatchGlob(pattern, s string) bool {
+	return matchRuneGlob(pattern, s, 0)
+}
+
+// matchRuneGlob matches an iterative '*'/'?' pattern over runes. When sep is
+// non-zero neither '*' nor '?' may consume it.
+func matchRuneGlob(pattern, s string, sep rune) bool {
+	p := []rune(pattern)
+	str := []rune(s)
+	star := -1
+	starMatch := 0
+	i, j := 0, 0
+	for j < len(str) {
+		if i < len(p) {
+			if p[i] == '?' && (sep == 0 || str[j] != sep) {
+				i++
+				j++
+				continue
+			}
+			if p[i] != '*' && p[i] == str[j] {
+				i++
+				j++
+				continue
+			}
+		}
+		if i < len(p) && p[i] == '*' {
+			star = i
+			starMatch = j
+			i++
+			continue
+		}
+		if star != -1 && starMatch < len(str) && (sep == 0 || str[starMatch] != sep) {
+			starMatch++
+			j = starMatch
+			i = star + 1
+			continue
+		}
+		return false
+	}
+	for i < len(p) && p[i] == '*' {
+		i++
+	}
+	return i == len(p)
 }
 
 // CancelAutomerge reports whether a live scheduled merge was removed.

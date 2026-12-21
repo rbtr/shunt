@@ -111,38 +111,163 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 	}
 }
 
-func TestProtectedBranchParsesRequirementsAnd404MeansNoRule(t *testing.T) {
-	var path string
+func TestProtectedBranchMatchesFirstRuleFromListAndFailsClosed(t *testing.T) {
+	rules := `[
+		{"rule_name":"Main","required_approvals":2,"block_on_rejected_reviews":true,"ignore_stale_approvals":true},
+		{"rule_name":"release/*","required_approvals":0},
+		{"rule_name":"release/team/*","required_approvals":3}
+	]`
+	mode := "ok"
+	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path = r.URL.Path
-		if r.URL.Path == "/api/v1/repos/o/r/branches/main/protection" {
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"required_approvals":2,"block_on_rejected_reviews":true,"block_on_official_review_requests":true,"ignore_stale_approvals":true}`)
+		calls++
+		if r.URL.Path != "/api/v1/repos/o/r/branch_protections" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
 			return
 		}
-		http.NotFound(w, r)
+		if r.URL.RawQuery != "" {
+			t.Errorf("unexpected query %q: list endpoint is unpaginated", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if mode == "error" {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"message":"forbidden"}`)
+			return
+		}
+		fmt.Fprint(w, rules)
 	}))
 	defer srv.Close()
 
 	c := New(srv.URL, "token")
+	// Plain rule names match case-insensitively.
 	p, err := c.ProtectedBranch(context.Background(), "o", "r", "main")
 	if err != nil {
 		t.Fatalf("ProtectedBranch: %v", err)
 	}
-	if p.RequiredApprovals != 2 || !p.BlockOnRejectedReviews || !p.BlockOnOfficialReviewRequests || !p.IgnoreStaleApprovals {
-		t.Fatalf("protection = %+v", p)
-	}
-	if !strings.Contains(path, "branches/main/protection") {
-		t.Fatalf("path = %s, want protection endpoint", path)
+	if p.RuleName != "Main" || p.RequiredApprovals != 2 || !p.IgnoreStaleApprovals {
+		t.Fatalf("protection = %+v, want plain Main rule via EqualFold", p)
 	}
 
-	// A branch with no rule returns a zero-value rule, not an error.
-	p, err = c.ProtectedBranch(context.Background(), "o", "r", "other")
+	// 'release/*' does not cross '/': release/team/1.2 must match release/team/*,
+	// not the earlier release/* rule.
+	p, err = c.ProtectedBranch(context.Background(), "o", "r", "release/team/1.2")
 	if err != nil {
-		t.Fatalf("ProtectedBranch (no rule): %v", err)
+		t.Fatalf("ProtectedBranch (nested glob): %v", err)
 	}
-	if p.RequiredApprovals != 0 || p.BlockOnRejectedReviews || p.BlockOnOfficialReviewRequests || p.IgnoreStaleApprovals {
-		t.Fatalf("protection (no rule) = %+v, want zero value", p)
+	if p.RuleName != "release/team/*" || p.RequiredApprovals != 3 {
+		t.Fatalf("nested protection = %+v, want release/team/* rule", p)
+	}
+
+	// A 403 listing error must fail closed, never read as an unprotected branch.
+	mode = "error"
+	if _, err := c.ProtectedBranch(context.Background(), "o", "r", "main"); err == nil {
+		t.Fatalf("ProtectedBranch (403) returned nil error, want fail-closed error")
+	}
+}
+
+func TestProtectedBranchNoMatchSingleRequestAndUnsupportedGlobFailsClosed(t *testing.T) {
+	calls := 0
+	body := "[]"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}))
+	defer srv.Close()
+
+	var rows []string
+	for i := 0; i < 60; i++ {
+		rows = append(rows, fmt.Sprintf(`{"rule_name":"other-%d","required_approvals":1}`, i))
+	}
+	body = "[" + strings.Join(rows, ",") + "]"
+	p, err := New(srv.URL, "token").ProtectedBranch(context.Background(), "o", "r", "main")
+	if err != nil {
+		t.Fatalf("ProtectedBranch (60 non-matching rules): %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("requests = %d, want exactly 1 (list endpoint is unpaginated)", calls)
+	}
+	if p.RuleName != "" || p.RequiredApprovals != 0 {
+		t.Fatalf("protection (no match) = %+v, want zero value", p)
+	}
+
+	body = `[{"rule_name":"main-[0-9]","required_approvals":1}]`
+	if _, err := New(srv.URL, "token").ProtectedBranch(context.Background(), "o", "r", "main-1"); err == nil {
+		t.Fatalf("character-class rule returned nil error, want fail-closed error")
+	}
+
+	body = `[{"rule_name":"release/**","required_approvals":1}]`
+	if _, err := New(srv.URL, "token").ProtectedBranch(context.Background(), "o", "r", "release/team/1.2"); err == nil {
+		t.Fatalf("'**' super-glob rule returned nil error, want fail-closed error")
+	}
+}
+
+func TestCommitStatusesPaginatesAndPicksLatestPerContext(t *testing.T) {
+	base := time.Date(2026, 7, 17, 10, 0, 0, 0, time.UTC)
+	var pages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/o/r/commits/abc123/statuses" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		pages = append(pages, r.URL.Query().Get("page"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("page") == "1" {
+			rows := make([]string, 0, 50)
+			rows = append(rows, fmt.Sprintf(`{"id":11,"context":"ci / unit","status":"failure","created_at":%q}`, base.Add(time.Minute).Format(time.RFC3339)))
+			for i := 0; i < 49; i++ {
+				rows = append(rows, fmt.Sprintf(`{"id":%d,"context":"other-%d","status":"success","created_at":%q}`, 20+i, i, base.Format(time.RFC3339)))
+			}
+			fmt.Fprintf(w, `[%s]`, strings.Join(rows, ","))
+			return
+		}
+		// Higher index wins even if its created_at timestamp is earlier.
+		fmt.Fprintf(w, `[{"id":12,"context":"ci / unit","status":"success","created_at":%q}]`, base.Format(time.RFC3339))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "token")
+	statuses, err := c.CommitStatuses(context.Background(), "o", "r", "abc123")
+	if err != nil {
+		t.Fatalf("CommitStatuses: %v", err)
+	}
+	if strings.Join(pages, ",") != "1,2" {
+		t.Fatalf("pages fetched = %v, want [1 2]", pages)
+	}
+	if len(statuses) != 50 {
+		t.Fatalf("len(statuses) = %d, want 50 distinct contexts", len(statuses))
+	}
+	for _, s := range statuses {
+		if s.Context == "ci / unit" && s.Status != "success" {
+			t.Fatalf("ci / unit status = %+v, want highest-index success", s)
+		}
+	}
+}
+
+func TestMatchGlob(t *testing.T) {
+	cases := []struct {
+		pattern, s string
+		want       bool
+	}{
+		{"ci / unit", "ci / unit", true},
+		{"ci / unit", "ci / unit extra", false},
+		{"checks / pre-commit *", "checks / pre-commit (pull_request)", true},
+		{"checks / pre-commit *", "checks / c4 (pull_request)", false},
+		{"*", "checks / c4 (pull_request)", true},
+		{"release/*", "release/1.2/notes", true},
+		{"ci/*/unit*", "ci/amd64/unit/matrix", true},
+		{"a?c", "abc", true},
+		{"?", "é", true},
+		{"??", "é", false},
+		{"a*b*c", "aXbYc", true},
+		{"a*b*c", "abcX", false},
+	}
+	for _, tc := range cases {
+		if got := MatchGlob(tc.pattern, tc.s); got != tc.want {
+			t.Errorf("MatchGlob(%q, %q) = %v, want %v", tc.pattern, tc.s, got, tc.want)
+		}
 	}
 }
 

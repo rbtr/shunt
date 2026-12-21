@@ -46,6 +46,7 @@ func (c *Client) SearchReposByTopic(ctx context.Context, topic string) ([]RepoRe
 
 // BranchProtection is the subset of a Forgejo branch-protection rule we manage.
 type BranchProtection struct {
+	RuleName                string   `json:"rule_name"`
 	EnableStatusCheck       bool     `json:"enable_status_check"`
 	StatusCheckContexts     []string `json:"status_check_contexts"`
 	EnablePush              bool     `json:"enable_push"`

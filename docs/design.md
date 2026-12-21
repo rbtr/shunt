@@ -159,15 +159,44 @@ back to source PRs:
 Forgejo's PR API does not expose a reliable "mergeable" flag (`mergeable: true`
 holds even for approval-blocked PRs), so shunt cannot reject a never-mergeable
 PR at admission via that field alone. Instead, shunt consults the base-branch
-protection rule directly: `readyNumbers` reads the protection config once per
-admission pass and, when the rule requires approvals or blocks on reviews, the
-PR's review list. A PR barred by the rule — insufficient official approvals, a
-live official changes-requested review, or an outstanding official review
-request — is refused entry to the queue entirely (no staging, no CI run). The
-rule is only consulted when it actually gates on something: a repo with no
-protection rule, or a rule without approval/review requirements, admits PRs
-unchanged. Approval semantics mirror Forgejo's merge gate: approvals must be
-official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
+protection rule directly from the `/branch_protections` list (one request: the
+list endpoint returns all rules in merge-gate priority order and ignores paging
+parameters), selecting the first rule whose `rule_name` matches the branch by
+Forgejo's rule matching (`EqualFold` for plain names; for `*`/`?` globs `/` is a
+separator so neither crosses it) and failing closed on a list or matching error
+rather than treating an error as an unprotected branch. Rules using glob
+character classes, alternation, escapes, or `'**'` super-globs are not supported
+by the fork and fail closed with an error. Forgejo's `/branches/{branch}/protection` path is
+parsed as a branch named `{branch}/protection` and 404s, so it is never used.
+Shunt reads the rule once per admission pass and checks the PR's review list
+and, when `enable_status_check` is set, its commit statuses on the PR head
+(latest by per-commit status index per context, paginated across the full
+status list). A PR barred by the rule — insufficient official approvals, a live
+official changes-requested review, an outstanding official review request, or
+a required status context missing or not `success` — is refused entry to the
+queue entirely (no staging, no CI run). Shunt excludes its own `status_context`
+status from required-status matching (even when a wildcard pattern also matches
+it) so shunt's own `pending` or `error` status never deadlocks admission. In
+status contexts `*` crosses `/` and `?` matches one rune, and every matching
+non-shunt status must be `success`. The rule is only consulted when it actually
+gates on something: a repo with no protection rule, or a rule without review or
+status requirements, admits PRs unchanged. Approval semantics mirror Forgejo's
+merge gate: approvals must be official, non-dismissed, and (when
+`ignore_stale_approvals` is set) non-stale.
+
+The same admission gate runs in three places so unmergeable PRs cannot slip in
+after admission: `readyNumbers` (new candidates), `resolve` (requeued and
+bisected candidates, including after a native-merge timeout), and the `land`
+preflight before each PR is released. A candidate `resolve` drops for a gate
+block is dropped from the batch regardless of whether its best-effort
+`merge-queue: pending` status annotation succeeds (a failed status POST never
+holds the queue head).
+If a PR loses its approval or turns a required check red while its batch is
+being tested, `land` does not release it into a doomed native merge and does not
+land later PRs from a staging tree that contained it: it sets `merge-queue` to
+`error` on the blocked PR and requeues the remaining PRs for a fresh staging
+run without it. A PR left with auto-merge scheduled can be picked up by a future
+`readyNumbers` pass once it satisfies the gate again.
 
 Separately, a PR whose scheduled native merge still does not complete within
 `nativeMergeTimeout` (5 minutes) accumulates a strike keyed by its head SHA.

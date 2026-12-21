@@ -69,6 +69,7 @@ type ForgeAPI interface {
 	ListReviews(ctx context.Context, owner, repo string, index int) ([]forge.Review, error)
 	ProtectedBranch(ctx context.Context, owner, repo, branch string) (forge.BranchProtection, error)
 	LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (forge.CommitStatus, bool, error)
+	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]forge.CommitStatus, error)
 	RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	SetCommitStatus(ctx context.Context, owner, repo, sha, context, state, desc, targetURL string) error
@@ -82,6 +83,7 @@ const (
 	landingClaimDescription   = "merge queue: preparing passed batch to land"
 	landingSuccessDescription = "merge queue: batch passed"
 	queueRestoreDescription   = "merge queue: re-queued after incomplete native merge"
+	queueBlockedDescription   = "merge queue: blocked by branch-protection policy on PR head"
 	nativeMergeTimeout        = 5 * time.Minute
 	// mergeStrikeCap is how many consecutive native-merge failures on the
 	// same PR head bounce the PR out of the queue instead of re-queueing it
@@ -304,16 +306,15 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Fetch the base-branch protection rule once per admission pass. If the
-	// rule requires approvals or blocks on reviews, a PR that cannot satisfy
-	// it (approval-blocked, changes-requested) must not enter the queue at
-	// all — it would otherwise waste a full staging/CI run before the
-	// native-merge timeout bounce catches it.
+	// Fetch the base-branch protection rule once per admission pass. A PR
+	// that cannot satisfy its review policy or required status checks must
+	// not enter the queue at all — it would otherwise waste a full staging/CI
+	// run before the native-merge timeout bounce catches it.
 	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 	if err != nil {
 		return nil, err
 	}
-	gate := admissionGate{protection: protection}
+	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
 	var nums []int
 	for _, p := range prs {
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -324,6 +325,17 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 		}
 		if !state.Scheduled {
 			e.logger.Info("PR not eligible for merge queue", "pr", p.Number, "reason", "not scheduled")
+			e.observeQueueExit(p.Number, "ineligible")
+			continue
+		}
+		// Check the branch-protection gate before asking Forgejo to schedule:
+		// a PR blocked by review policy or a required status check on its head
+		// would never merge and must not consume a staging run (and needs no
+		// ScheduleAutomerge POST).
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
+			return nil, err
+		} else if blocked {
+			e.logger.Info("PR blocked from merge queue by branch-protection policy", "pr", p.Number, "reason", reason)
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
@@ -342,24 +354,7 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
-		// For an already-scheduled PR the 409 path skips Forgejo's 422
-		// requirement validation, so re-check the review policy ourselves:
-		// a PR blocked by approvals or a live changes-requested review would
-		// never merge and must not consume a staging/CI run.
-		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number); err != nil {
-			return nil, err
-		} else if blocked {
-			e.logger.Info("PR blocked from merge queue by review policy", "pr", p.Number, "reason", reason)
-			e.observeQueueExit(p.Number, "ineligible")
-			continue
-		}
-		ok, err := e.queued(ctx, p)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			nums = append(nums, p.Number)
-		}
+		nums = append(nums, p.Number)
 	}
 	sort.Ints(nums)
 	if e.cfg.MaxBatch > 0 && len(nums) > e.cfg.MaxBatch {
@@ -368,54 +363,118 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	return nums, nil
 }
 
-// admissionGate replicates the branch-protection review policy that Forgejo's
-// merge gate applies, so shunt can refuse to queue a PR that can never merge.
-// The rule only blocks when it actually requires something; a repo with no
-// protection rule (or one without approval/review requirements) admits freely.
+// admissionGate replicates the branch-protection review and status-check policy
+// that Forgejo's merge gate applies, so shunt can refuse to queue a PR that
+// cannot merge on its current head. The rule only blocks when it actually
+// requires something; a repo with no protection rule admits freely.
 type admissionGate struct {
 	protection forge.BranchProtection
+	statusCtx  string // shunt's own status context, never required before shunt runs
 }
 
-// blocks reports whether the PR is barred from the queue by the base-branch
-// review policy, and why. It mirrors HasEnoughApprovals,
-// MergeBlockedByRejectedReview, and MergeBlockedByOfficialReviewRequests:
-// approvals must be official, non-dismissed, and (when IgnoreStaleApprovals)
-// non-stale; a live REQUEST_CHANGES blocks when BlockOnRejectedReviews; an
-// outstanding official review request blocks when
-// BlockOnOfficialReviewRequests.
-func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int) (bool, string, error) {
+// requiredContexts lists the branch-protection status contexts other than
+// shunt's own context (requiring shunt's context before staging would deadlock).
+func (g admissionGate) requiredContexts() []string {
+	if !g.protection.EnableStatusCheck {
+		return nil
+	}
+	var out []string
+	for _, c := range g.protection.StatusCheckContexts {
+		if c != "" && c != g.statusCtx {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// blocks reports whether the PR head is barred from the queue by the base-branch
+// review or status-check policy, and why. The review part mirrors
+// HasEnoughApprovals, MergeBlockedByRejectedReview, and
+// MergeBlockedByOfficialReviewRequests: approvals must be official,
+// non-dismissed, and (when IgnoreStaleApprovals) non-stale; a live
+// REQUEST_CHANGES blocks when BlockOnRejectedReviews; an outstanding official
+// review request blocks when BlockOnOfficialReviewRequests.
+func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int, headSHA string) (bool, string, error) {
 	p := g.protection
-	if p.RequiredApprovals == 0 && !p.BlockOnRejectedReviews && !p.BlockOnOfficialReviewRequests {
+	reviewGates := p.RequiredApprovals > 0 || p.BlockOnRejectedReviews || p.BlockOnOfficialReviewRequests
+	contexts := g.requiredContexts()
+	if !reviewGates && len(contexts) == 0 {
 		return false, "", nil
 	}
-	reviews, err := fc.ListReviews(ctx, owner, repo, num)
-	if err != nil {
-		return false, "", err
+	if reviewGates {
+		reviews, err := fc.ListReviews(ctx, owner, repo, num)
+		if err != nil {
+			return false, "", err
+		}
+		var granted int64
+		for _, r := range reviews {
+			if r.Dismissed {
+				continue
+			}
+			if r.State == "APPROVED" && r.Official && (!p.IgnoreStaleApprovals || !r.Stale) {
+				granted++
+			}
+			if p.BlockOnRejectedReviews && r.State == "REQUEST_CHANGES" && r.Official {
+				return true, "a reviewer requested changes", nil
+			}
+			if p.BlockOnOfficialReviewRequests && r.State == "REQUEST_REVIEW" && r.Official {
+				return true, "an official review was requested", nil
+			}
+		}
+		if p.RequiredApprovals > 0 && granted < p.RequiredApprovals {
+			return true, fmt.Sprintf("needs %d more approval(s)", p.RequiredApprovals-granted), nil
+		}
 	}
-	var granted int64
-	for _, r := range reviews {
-		if r.Dismissed {
-			continue
+	if len(contexts) > 0 {
+		statuses, err := fc.CommitStatuses(ctx, owner, repo, headSHA)
+		if err != nil {
+			return false, "", err
 		}
-		if r.State == "APPROVED" && r.Official && (!p.IgnoreStaleApprovals || !r.Stale) {
-			granted++
+		for _, pattern := range contexts {
+			anyMatch := false
+			matched := false
+			badState := ""
+			for _, s := range statuses {
+				if !forge.MatchGlob(pattern, s.Context) {
+					continue
+				}
+				anyMatch = true
+				if s.Context == g.statusCtx {
+					continue
+				}
+				matched = true
+				if s.Status != "success" {
+					badState = s.Status
+				}
+			}
+			if !matched {
+				if anyMatch {
+					// The pattern matched only shunt's own status context.
+					continue
+				}
+				return true, fmt.Sprintf("required status check %q has not reported on the PR head", pattern), nil
+			}
+			if badState != "" {
+				return true, fmt.Sprintf("required status check %q is %s on the PR head", pattern, badState), nil
+			}
 		}
-		if p.BlockOnRejectedReviews && r.State == "REQUEST_CHANGES" && r.Official {
-			return true, "a reviewer requested changes", nil
-		}
-		if p.BlockOnOfficialReviewRequests && r.State == "REQUEST_REVIEW" && r.Official {
-			return true, "an official review was requested", nil
-		}
-	}
-	if p.RequiredApprovals > 0 && granted < p.RequiredApprovals {
-		return true, fmt.Sprintf("needs %d more approval(s)", p.RequiredApprovals-granted), nil
 	}
 	return false, "", nil
 }
 
-// resolve drops PRs from a candidate that are no longer open or no longer have
-// auto-merge scheduled (e.g. merged in a prior sub-batch, or bounced).
+// resolve drops PRs from a candidate that are no longer open, no longer have
+// auto-merge scheduled (e.g. merged in a prior sub-batch, or bounced), or fail
+// the base-branch admission gate on their current head. Requeued candidates go
+// through here, so review or status failures cannot bypass admission.
 func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, error) {
+	if len(nums) == 0 {
+		return nil, nil
+	}
+	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	if err != nil {
+		return nil, err
+	}
+	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
 	var out []forge.PullRequest
 	for _, n := range nums {
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
@@ -426,8 +485,6 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		// Fast-fail for bounced/cancelled PRs — don't call ScheduleAutomerge
-		// (which is an admission gate for new PRs) just to re-check already-bounced ones.
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, n)
 		if err != nil {
 			return nil, err
@@ -437,21 +494,20 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		ok, err := e.queued(ctx, pr)
-		if err != nil {
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
 			return nil, err
-		}
-		if ok {
-			out = append(out, pr)
-		} else {
+		} else if blocked {
+			e.logger.Info("dropping PR in resolve: admission gate blocked", "pr", n, "reason", reason)
+			// Best-effort annotation: never hold the queue hostage to a status POST.
+			if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "pending", queueBlockedDescription, ""); err != nil && !errors.Is(err, forge.ErrUnavailable) {
+				e.logger.Warn("set admission-blocked status failed", "pr", n, "error", err)
+			}
 			e.observeQueueExit(n, "dropped")
+			continue
 		}
+		out = append(out, pr)
 	}
 	return out, nil
-}
-
-func (e *Engine) queued(ctx context.Context, pr forge.PullRequest) (bool, error) {
-	return e.queueEligibility(ctx, pr)
 }
 
 func (e *Engine) queueEligibility(ctx context.Context, pr forge.PullRequest) (bool, error) {
@@ -490,12 +546,13 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		e.lingerSince = time.Time{}
 	}
 	cand := e.pending[0]
-	e.pending = e.pending[1:]
-
 	prs, err := e.resolve(ctx, cand)
 	if err != nil {
+		// Keep the candidate in e.pending so a transient API error cannot
+		// drop a requeued batch from state that is checkpointed on error.
 		return false, err
 	}
+	e.pending = e.pending[1:]
 	if len(prs) == 0 {
 		return false, nil
 	}
@@ -666,6 +723,14 @@ func (e *Engine) activeHeadChanged(ctx context.Context, a *activeBatch) (bool, e
 // merge has not completed by the deadline it returns unresolved and the next
 // tick re-checks (nativeMergeTimeout recovery still applies across ticks).
 func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merged int, err error) {
+	var gate admissionGate
+	if len(a.prs) > 0 {
+		protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+		if err != nil {
+			return false, merged, err
+		}
+		gate = admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
+	}
 	for len(a.prs) > 0 {
 		staged := a.prs[0]
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -719,6 +784,19 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if !queued {
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
 			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
+		}
+
+		// A PR can lose approval or turn a required check red while its batch is
+		// in staging. Do not release it into a doomed native merge, and do not
+		// land PRs behind it from a staging tree that contained it: requeue the
+		// remainder so it is tested again without the blocked PR.
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, current.Head.Sha); err != nil {
+			return false, merged, err
+		} else if blocked {
+			e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)
+			e.requeueActiveRemainder("requeued after an earlier PR was blocked before landing", a.prs[1:])
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
